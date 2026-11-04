@@ -76,7 +76,7 @@ jobs:
           } > ~/.oci/config
 
           chmod 600 ~/.oci/config
-
+      
       - name: Inspect Oracle and retry if appropriate
         id: oracle
         if: steps.marker.outputs.stop != 'true'
@@ -88,42 +88,60 @@ jobs:
           echo "Checking Resource Manager stack..."
 
           oci resource-manager stack get \
-            --stack-id "$STACK_ID" > /dev/null
+            --stack-id "$STACK_ID" \
+            --output json > stack.json
 
           oci resource-manager job list \
             --stack-id "$STACK_ID" \
             --all \
             --output json > jobs.json
 
-          # Never submit an Apply while any stack job
-          # is still active.
-          ACTIVE=$(jq '
-            [.data[]
-              | select(
-                  ."lifecycle-state" == "ACCEPTED" or
-                  ."lifecycle-state" == "IN_PROGRESS" or
-                  ."lifecycle-state" == "CANCELING"
-                )
+          # Verify the response before processing it.
+          if ! jq -e '.data | type == "array"' \
+              jobs.json >/dev/null; then
+            echo "Unexpected Oracle job-list response."
+            exit 1
+          fi
+
+          # Check all jobs, not just Apply jobs.
+          ACTIVE=$(jq -r '
+            [.data[] |
+              select(
+                ."lifecycle-state" == "ACCEPTED" or
+                ."lifecycle-state" == "IN_PROGRESS" or
+                ."lifecycle-state" == "CANCELING"
+              )
             ] | length
           ' jobs.json)
 
+          echo "Active jobs: $ACTIVE"
+
           if [ "$ACTIVE" -gt 0 ]; then
-            echo "Another stack job is active."
-            echo "No new Apply will be submitted."
+            echo "Another Resource Manager job is active."
+            echo "Skipping this attempt."
             exit 0
           fi
 
+          # Find the newest Apply job.
           LATEST=$(jq -c '
-            [.data[]
-              | select(.operation == "APPLY")
+            [.data[] |
+              select(.operation == "APPLY")
             ]
             | sort_by(."time-created")
             | last // null
           ' jobs.json)
 
-          if [ "$LATEST" != "null" ]; then
-            STATE=$(jq -r '."lifecycle-state"' <<< "$LATEST")
-            JOB_ID=$(jq -r '.id' <<< "$LATEST")
+          if [ -z "$LATEST" ] || \
+             [ "$LATEST" = "null" ]; then
+            echo "No previous Apply job found."
+            echo "This is a new stack."
+          else
+            STATE=$(jq -r \
+              '."lifecycle-state" // "UNKNOWN"' \
+              <<< "$LATEST")
+
+            JOB_ID=$(jq -r \
+              '.id // empty' <<< "$LATEST")
 
             echo "Latest Apply state: $STATE"
 
@@ -134,10 +152,16 @@ jobs:
                 exit 0
                 ;;
 
-              FAILED)
-                echo "Checking exact failure reason..."
+              ACCEPTED|IN_PROGRESS|CANCELING)
+                echo "Apply job is still active."
+                exit 0
+                ;;
 
-                oci resource-manager job get-job-logs \
+              FAILED)
+                echo "Checking failure reason..."
+
+                oci resource-manager job \
+                  get-job-logs \
                   --job-id "$JOB_ID" \
                   --all \
                   --output json > logs.json
@@ -146,9 +170,9 @@ jobs:
                   [.data[] | .message // ""]
                   | join(" ")
                   | test(
-                      "Out of host capacity|Out of capacity";
-                      "i"
-                    )
+                    "Out of host capacity|Out of capacity";
+                    "i"
+                  )
                 ' logs.json)
 
                 if [ "$CAPACITY_ERROR" != "true" ]; then
@@ -158,11 +182,11 @@ jobs:
                 fi
 
                 echo "Capacity still unavailable."
-                echo "Safe to try another Apply."
+                echo "Safe to retry."
                 ;;
 
-              CANCELED|CANCELING)
-                echo "Job canceled or canceling."
+              CANCELED)
+                echo "Previous Apply was canceled."
                 exit 1
                 ;;
 
@@ -171,13 +195,9 @@ jobs:
                 exit 1
                 ;;
             esac
-          else
-            echo "No previous Apply job found."
-            echo "Review the stack plan before first use."
-            exit 1
           fi
 
-          echo "Submitting an Apply retry..."
+          echo "Submitting an Apply job..."
 
           oci resource-manager job create-apply-job \
             --stack-id "$STACK_ID" \
@@ -186,8 +206,15 @@ jobs:
             --output json > new-job.json
 
           NEW_JOB_ID=$(jq -r '.data.id' new-job.json)
+
+          if [ -z "$NEW_JOB_ID" ] || \
+             [ "$NEW_JOB_ID" = "null" ]; then
+            echo "Apply submitted without a valid job ID."
+            exit 1
+          fi
+
           echo "New Apply job submitted: $NEW_JOB_ID"
-          echo "The next scheduled run will check it."
+          echo "Next run will check its status."
 
       - name: Create one-time success notification
         if: steps.oracle.outputs.ready == 'true'
