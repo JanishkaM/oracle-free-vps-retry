@@ -3,8 +3,9 @@ name: Oracle Free VPS Retry
 
 on:
   schedule:
-    # Every 2 hours, at minute 17 (UTC).
+    # Every 2 hours, UTC
     - cron: "17 */2 * * *"
+
   workflow_dispatch:
 
 permissions:
@@ -17,37 +18,54 @@ concurrency:
 
 jobs:
   retry:
+    name: Retry Oracle VPS
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
-      - name: Check whether success was already reported
+      # ----------------------------------------
+      # 1. Check previous success notification
+      # ----------------------------------------
+      - name: Check success notification
         id: marker
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          FOUND=$(gh issue list \
+          echo "Checking previous success notifications..."
+
+          COUNT=$(gh issue list \
             --repo "$GITHUB_REPOSITORY" \
             --state all \
             --limit 100 \
             --json title \
-            --jq '[.[] | select(.title == "Oracle VPS Provisioned")] | length')
+            --jq '[.[] |
+              select(.title == "Oracle VPS Provisioned")
+            ] | length')
 
-          if [ "$FOUND" -gt 0 ]; then
-            echo "Provisioning previously reported."
+          if [ "$COUNT" -gt 0 ]; then
+            echo "VPS already reported as provisioned."
             echo "stop=true" >> "$GITHUB_OUTPUT"
           else
+            echo "No success notification exists."
             echo "stop=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # ----------------------------------------
+      # 2. Install OCI CLI
+      # ----------------------------------------
       - name: Install Oracle CLI
         if: steps.marker.outputs.stop != 'true'
         run: |
+          set -euo pipefail
+
           python -m pip install --user oci-cli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      # ----------------------------------------
+      # 3. Configure Oracle API authentication
+      # ----------------------------------------
       - name: Configure Oracle credentials
         if: steps.marker.outputs.stop != 'true'
         env:
@@ -59,24 +77,30 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p ~/.oci
-          chmod 700 ~/.oci
+          mkdir -p "$HOME/.oci"
+          chmod 700 "$HOME/.oci"
 
           printf '%s\n' "$OCI_PRIVATE_KEY" \
-            > ~/.oci/oci_api_key.pem
-          chmod 600 ~/.oci/oci_api_key.pem
+            > "$HOME/.oci/oci_api_key.pem"
+
+          chmod 600 "$HOME/.oci/oci_api_key.pem"
 
           {
             echo "[DEFAULT]"
             echo "user=$OCI_USER"
             echo "tenancy=$OCI_TENANCY"
             echo "fingerprint=$OCI_FINGERPRINT"
-            echo "key_file=$HOME/.oci/oci_api_key.pem"
             echo "region=$OCI_REGION"
-          } > ~/.oci/config
+            echo "key_file=$HOME/.oci/oci_api_key.pem"
+          } > "$HOME/.oci/config"
 
-          chmod 600 ~/.oci/config
-      
+          chmod 600 "$HOME/.oci/config"
+
+          echo "OCI credentials configured."
+
+      # ----------------------------------------
+      # 4. Inspect stack and optionally Apply
+      # ----------------------------------------
       - name: Inspect Oracle and retry if appropriate
         id: oracle
         if: steps.marker.outputs.stop != 'true'
@@ -85,27 +109,49 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Checking Resource Manager stack..."
+          echo "Checking Oracle Resource Manager stack..."
 
+          # Verify stack access
           oci resource-manager stack get \
             --stack-id "$STACK_ID" \
             --output json > stack.json
 
+          echo "Stack access verified."
+
+          # Fetch all jobs for the configured stack
           oci resource-manager job list \
             --stack-id "$STACK_ID" \
             --all \
-            --output json > jobs.json
+            --output json > jobs-response.json
 
-          # Verify the response before processing it.
-          if ! jq -e '.data | type == "array"' \
-              jobs.json >/dev/null; then
-            echo "Unexpected Oracle job-list response."
-            exit 1
-          fi
+          # Oracle CLI versions may return:
+          # { "data": [...] }
+          # OR
+          # { "data": { "items": [...] } }
+          #
+          # Normalize both into a single array.
 
-          # Check all jobs, not just Apply jobs.
-          ACTIVE=$(jq -r '
-            [.data[] |
+          jq -e '
+            if (.data | type) == "array" then
+              .data
+            elif (.data | type) == "object"
+                 and (.data.items | type) == "array" then
+              .data.items
+            else
+              error("Unsupported Oracle jobs response")
+            end
+          ' jobs-response.json > jobs.json
+
+          JOB_COUNT=$(jq 'length' jobs.json)
+
+          echo "Jobs found: $JOB_COUNT"
+
+          # ------------------------------------
+          # Check for active Resource Manager jobs
+          # ------------------------------------
+          ACTIVE=$(jq '
+            [
+              .[] |
               select(
                 ."lifecycle-state" == "ACCEPTED" or
                 ."lifecycle-state" == "IN_PROGRESS" or
@@ -117,57 +163,85 @@ jobs:
           echo "Active jobs: $ACTIVE"
 
           if [ "$ACTIVE" -gt 0 ]; then
-            echo "Another Resource Manager job is active."
-            echo "Skipping this attempt."
+            echo "An Oracle job is already active."
+            echo "Skipping new Apply."
             exit 0
           fi
 
-          # Find the newest Apply job.
+          # ------------------------------------
+          # Get latest Apply job
+          # ------------------------------------
           LATEST=$(jq -c '
-            [.data[] |
+            [
+              .[] |
               select(.operation == "APPLY")
             ]
             | sort_by(."time-created")
             | last // null
           ' jobs.json)
 
-          if [ -z "$LATEST" ] || \
-             [ "$LATEST" = "null" ]; then
+          # ------------------------------------
+          # New stack without Apply history
+          # ------------------------------------
+          if [ "$LATEST" = "null" ]; then
             echo "No previous Apply job found."
-            echo "This is a new stack."
+            echo "Starting initial Apply for new stack."
+
           else
             STATE=$(jq -r \
               '."lifecycle-state" // "UNKNOWN"' \
               <<< "$LATEST")
 
             JOB_ID=$(jq -r \
-              '.id // empty' <<< "$LATEST")
+              '.id // empty' \
+              <<< "$LATEST")
 
             echo "Latest Apply state: $STATE"
 
             case "$STATE" in
+
               SUCCEEDED)
-                echo "Apply succeeded."
+                echo "Oracle Terraform Apply succeeded!"
                 echo "ready=true" >> "$GITHUB_OUTPUT"
                 exit 0
                 ;;
 
               ACCEPTED|IN_PROGRESS|CANCELING)
-                echo "Apply job is still active."
+                echo "Apply is still active."
                 exit 0
                 ;;
 
               FAILED)
-                echo "Checking failure reason..."
+                echo "Previous Apply failed."
+                echo "Checking the error reason..."
 
-                oci resource-manager job \
-                  get-job-logs \
+                if [ -z "$JOB_ID" ]; then
+                  echo "Missing previous job ID."
+                  exit 1
+                fi
+
+                oci resource-manager job get-job-logs \
                   --job-id "$JOB_ID" \
                   --all \
-                  --output json > logs.json
+                  --output json > logs-response.json
+
+                # Normalize the log response
+                jq -e '
+                  if (.data | type) == "array" then
+                    .data
+                  elif (.data | type) == "object"
+                       and (.data.items | type) == "array" then
+                    .data.items
+                  else
+                    error("Unsupported Oracle log response")
+                  end
+                ' logs-response.json > logs.json
 
                 CAPACITY_ERROR=$(jq -r '
-                  [.data[] | .message // ""]
+                  [
+                    .[] |
+                    (.message // "")
+                  ]
                   | join(" ")
                   | test(
                     "Out of host capacity|Out of capacity";
@@ -176,28 +250,33 @@ jobs:
                 ' logs.json)
 
                 if [ "$CAPACITY_ERROR" != "true" ]; then
-                  echo "Non-capacity error detected."
-                  echo "Manual investigation required."
+                  echo "Non-capacity failure found."
+                  echo "Manual investigation is required."
                   exit 1
                 fi
 
-                echo "Capacity still unavailable."
-                echo "Safe to retry."
+                echo "Confirmed: Out of host capacity."
+                echo "Retrying the Apply operation."
                 ;;
 
               CANCELED)
                 echo "Previous Apply was canceled."
+                echo "Manual review required."
                 exit 1
                 ;;
 
               *)
-                echo "Unexpected state: $STATE"
+                echo "Unexpected Apply state: $STATE"
                 exit 1
                 ;;
+
             esac
           fi
 
-          echo "Submitting an Apply job..."
+          # ------------------------------------
+          # Submit new Apply job
+          # ------------------------------------
+          echo "Submitting Oracle Apply job..."
 
           oci resource-manager job create-apply-job \
             --stack-id "$STACK_ID" \
@@ -205,17 +284,21 @@ jobs:
             --display-name "github-capacity-retry" \
             --output json > new-job.json
 
-          NEW_JOB_ID=$(jq -r '.data.id' new-job.json)
+          NEW_JOB_ID=$(jq -r \
+            '.data.id // empty' new-job.json)
 
-          if [ -z "$NEW_JOB_ID" ] || \
-             [ "$NEW_JOB_ID" = "null" ]; then
-            echo "Apply submitted without a valid job ID."
+          if [ -z "$NEW_JOB_ID" ]; then
+            echo "Apply did not return a valid job ID."
             exit 1
           fi
 
-          echo "New Apply job submitted: $NEW_JOB_ID"
-          echo "Next run will check its status."
+          echo "Apply job submitted successfully."
+          echo "Job ID: $NEW_JOB_ID"
+          echo "Next scheduled run will check its state."
 
+      # ----------------------------------------
+      # 5. One-time success notification
+      # ----------------------------------------
       - name: Create one-time success notification
         if: steps.oracle.outputs.ready == 'true'
         env:
@@ -224,35 +307,43 @@ jobs:
         run: |
           set -euo pipefail
 
-          FOUND=$(gh issue list \
+          echo "Preparing VPS success notification..."
+
+          EXISTING=$(gh issue list \
             --repo "$GITHUB_REPOSITORY" \
             --state all \
             --limit 100 \
             --json title \
-            --jq '[.[] | select(.title == "Oracle VPS Provisioned")] | length')
+            --jq '[.[] |
+              select(.title == "Oracle VPS Provisioned")
+            ] | length')
 
-          if [ "$FOUND" -gt 0 ]; then
+          if [ "$EXISTING" -gt 0 ]; then
             echo "Notification already exists."
             exit 0
           fi
 
           {
-            echo "Oracle Resource Manager Apply succeeded."
+            echo "## Oracle VPS Provisioned"
             echo ""
             if [ -n "$NOTIFY_USER" ]; then
               echo "@$NOTIFY_USER"
               echo ""
             fi
-            echo "Region: ap-mumbai-1"
-            echo "Instance: ubuntu-vps"
+            echo "The Oracle Resource Manager Apply succeeded."
             echo ""
-            echo "Next steps:"
-            echo "1. Open Oracle Cloud Compute Instances."
-            echo "2. Verify ubuntu-vps is RUNNING."
-            echo "3. Copy its public IPv4 address."
-            echo "4. Connect using your SSH private key."
+            echo "**Region:** ap-mumbai-1"
+            echo "**Instance:** ubuntu-vps"
+            echo "**Shape:** VM.Standard.A1.Flex"
             echo ""
-            echo "Disable this scheduled workflow after verification."
+            echo "### Next steps"
+            echo ""
+            echo "1. Open Oracle Cloud Console."
+            echo "2. Navigate to Compute > Instances."
+            echo "3. Verify the instance state is RUNNING."
+            echo "4. Copy its public IPv4 address."
+            echo "5. Connect using your Mac SSH private key."
+            echo "6. Disable the scheduled GitHub workflow."
           } > notification.txt
 
           gh issue create \
@@ -260,4 +351,4 @@ jobs:
             --title "Oracle VPS Provisioned" \
             --body-file notification.txt
 
-          echo "Success notification created."
+          echo "GitHub success notification created."
